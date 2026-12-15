@@ -100,6 +100,22 @@ pane unclaimed. Use `--agent <name>` to override that, which is what an interact
 `--agent opencode` and then `opencode`) from inside it yourself later, since herdr only ever sees
 the host side of the pane and can't detect an agent started *after* the shell already began.
 
+### Git worktrees
+
+A pane opened inside a git worktree works without extra setup. Run `exec` from the worktree
+and the agent starts *there*, inside the devcontainer that was created for the enclosing
+repo:
+
+```sh
+cd ~/github/myrepo/my-branch        # a wt worktree
+herdr-devcontainer-status exec pi
+```
+
+The mapping has one requirement: the worktree must live under the folder the container was
+created for. A worktree in a sibling directory isn't inside the container's workspace mount;
+there, `exec` reports the worktree's own devcontainer like any other project —
+"Dev container not found" until that project's container is up.
+
 ### Put it on your `PATH`
 
 There's no manifest action for `exec` itself, since it has to stay bound to the pane it's run
@@ -145,6 +161,10 @@ Once it's installed and a sidebar row is configured, day to day this is entirely
   start one).
 - **`no container labelled for <path>`** — that project's devcontainer hasn't been started yet:
   `devcontainer up --workspace-folder .` in it first.
+- **`exec: <path>: not found in the container`** — the pane's cwd resolved to a container,
+  but that directory isn't visible inside it: the worktree (or subdirectory) sits outside
+  the folder the container was created for. `wt` layouts — worktrees under the repo root —
+  are inside it; sibling-directory layouts are not.
 - **`no relay binary published for container arch <arch>`** — the container's CPU architecture
   isn't one of the two the plugin ships (`x86_64`/`aarch64` Linux, static musl). `exec` still
   runs the command; only agent-state reporting is unavailable. The one exception is this

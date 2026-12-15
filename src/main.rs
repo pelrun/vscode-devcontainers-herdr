@@ -5,6 +5,7 @@ mod forward;
 mod report;
 mod settings;
 mod supervise;
+mod workspace;
 
 use std::path::{Path, PathBuf};
 
@@ -209,34 +210,31 @@ fn say(outcome: Result<String, String>) -> i32 {
 }
 
 fn detect(cwd: &Path) -> Status {
-    let Some(found) = discover::find(cwd) else {
-        return Status {
-            status: "none",
-            project_root: None,
-            container: None,
-            error: None,
-        };
-    };
-
+    let discovery = discover::find(cwd).map(|d| d.project_root);
     match docker::list() {
-        Ok(containers) => {
-            let matched = docker::container_for(&containers, &found.project_root);
-            Status {
-                status: match matched {
-                    Some(c) if c.is_running() => "running",
-                    Some(_) => "stopped",
-                    None => "none",
-                },
-                project_root: Some(found.project_root),
-                container: matched.map(|c| c.name.clone()),
-                error: None,
-            }
-        }
         Err(e) => Status {
             status: "error",
-            project_root: Some(found.project_root),
+            project_root: discovery,
             container: None,
             error: Some(e),
+        },
+        Ok(containers) => match workspace::resolve(cwd, &containers, discovery.as_deref()) {
+            Some(resolved) => Status {
+                status: if resolved.container.is_running() {
+                    "running"
+                } else {
+                    "stopped"
+                },
+                project_root: Some(resolved.root),
+                container: Some(resolved.container.name.clone()),
+                error: None,
+            },
+            None => Status {
+                status: "none",
+                project_root: discovery,
+                container: None,
+                error: None,
+            },
         },
     }
 }

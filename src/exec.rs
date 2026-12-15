@@ -32,6 +32,7 @@ use std::process::{Command, Stdio};
 use crate::docker;
 use crate::settings;
 use crate::supervise;
+use crate::workspace::{self, CwdTarget};
 
 /// Set on the re-exec so the spoofed process doesn't spoof itself again.
 const ARGV0_GUARD: &str = "HERDR_EXEC_ARGV0";
@@ -154,12 +155,17 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     }
 
-    // The workspace comes from discovery, not from this binary's location: herdr
-    // links the plugin from its own directory, so argv[0] says nothing about
-    // which project the pane is in.
-    let Some(root) = workspace_root() else {
-        eprintln!("exec: no devcontainer configuration above the pane's cwd");
-        return 1;
+    // The workspace comes from docker's labels first, not from this binary's
+    // location or from config discovery alone: herdr links the plugin from its
+    // own directory, so argv[0] says nothing about which project the pane is
+    // in — and a worktree's own checked-out `.devcontainer/` is not the
+    // devcontainer that will run this command. See the `workspace` module.
+    let plan = match workspace_plan() {
+        Ok(plan) => plan,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
     };
 
     // Same problem build.sh has with cargo: herdr starts a pane's command without
@@ -178,7 +184,13 @@ pub fn run(args: &[String]) -> i32 {
         // Not in a herdr pane (or herdr's shell integration isn't active): there
         // is no pane to report to, so skip the relay work and run the command.
         eprintln!("exec: HERDR_PANE_ID unset — running without agent reporting");
-        return wait(devcontainer(&cli, &root, &[], args));
+        return wait(devcontainer_for_target(
+            &cli,
+            &plan.cli_root,
+            &[],
+            &apply_cwd(args, &plan.target),
+            plan.container.as_ref(),
+        ));
     };
 
     if let Some(name) = claim.as_deref() {
@@ -198,21 +210,87 @@ pub fn run(args: &[String]) -> i32 {
         supervise::bridge()
             .start(&|| crate::forward::tcp_answers(&settings::bridge_bind(), settings::port())),
     );
-    let socket = container_relay(&cli, &root, "start").unwrap_or_else(|msg| {
-        eprintln!("{msg}");
-        settings::CONTAINER_SOCKET.to_string()
-    });
+    let socket = container_relay(&cli, &plan.cli_root, plan.container.as_ref(), "start")
+        .unwrap_or_else(|msg| {
+            eprintln!("{msg}");
+            settings::CONTAINER_SOCKET.to_string()
+        });
 
     // No exec: this process is the pane's claimed agent for detection purposes,
     // so it has to outlive the call. Interactive agents put the tty in raw
     // mode, so Ctrl-C reaches them as a keypress rather than a signal to this
     // process group — no signal plumbing here.
-    wait(devcontainer(
+    wait(devcontainer_for_target(
         &cli,
-        &root,
+        &plan.cli_root,
         &session_env(&pane, &socket),
-        args,
+        &apply_cwd(args, &plan.target),
+        plan.container.as_ref(),
     ))
+}
+
+/// What `exec` runs against: the CLI-facing workspace folder, the container to
+/// drive (when docker's labels resolved one for this pane's cwd — for a
+/// worktree, the enclosing root's), and where inside it the command runs.
+struct Plan {
+    cli_root: PathBuf,
+    container: Option<docker::Container>,
+    target: CwdTarget,
+}
+
+/// Docker's labels decide membership (`workspace::resolve`); config discovery
+/// only backs the fallback for a project whose container isn't up (or known)
+/// yet, where the CLI's own label lookup gets its shot — the behavior that
+/// lets `exec` work against any project at all.
+fn workspace_plan() -> Result<Plan, String> {
+    let dir = pane_dir();
+    let config_root = crate::discover::find(&dir).map(|d| d.project_root);
+    let containers = docker::list().unwrap_or_default();
+    if let Some(resolved) = workspace::resolve(&dir, &containers, config_root.as_deref()) {
+        return Ok(Plan {
+            cli_root: resolved.cli_root,
+            container: Some(resolved.container.clone()),
+            target: resolved.target,
+        });
+    }
+    match config_root {
+        Some(config_root) => Ok(Plan {
+            cli_root: config_root,
+            container: None,
+            target: CwdTarget::Root,
+        }),
+        None => Err("exec: no devcontainer configuration above the pane's cwd".to_string()),
+    }
+}
+
+/// Where this process was launched from — the pane's cwd when herdr supplied
+/// one, the shell's cwd otherwise, WSL-normalized like every host path.
+fn pane_dir() -> PathBuf {
+    let cwd = std::env::var_os("HERDR_PANE_CWD")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    PathBuf::from(docker::normalize_wsl_path(&cwd.to_string_lossy()))
+}
+
+/// Wrap the command so it runs in `target` inside the container. The wrapper
+/// is `sh -c` with the target dir as `$0` and the command passed through
+/// `"$@"`, so nothing gets re-quoted; `exec` then replaces the shell, keeping
+/// the agent as the process the CLI — and herdr's pane — actually waits on.
+fn apply_cwd(args: &[String], target: &CwdTarget) -> Vec<String> {
+    let dir = match target {
+        CwdTarget::Root => return args.to_vec(),
+        CwdTarget::Absolute(dir) | CwdTarget::Relative(dir) => dir,
+    };
+    let mut wrapped = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "cd -- \"$0\" || { echo \"exec: $0: not found in the container\" >&2; exit 127; }; exec \"$@\""
+            .to_string(),
+        dir.to_string_lossy().into_owned(),
+    ];
+    wrapped.extend(args.iter().cloned());
+    wrapped
 }
 
 /// herdr decides *which* agent a pane is running by scanning the pane's
@@ -311,18 +389,10 @@ fn session_env(pane: &str, socket: &str) -> Vec<(&'static str, String)> {
 }
 
 /// Build `devcontainer exec --workspace-folder <root> [--remote-env K=V …] cmd…`.
-fn devcontainer(
-    cli: &Path,
-    root: &Path,
-    env: &[(&'static str, String)],
-    command: &[String],
-) -> Command {
-    let target = docker::list()
-        .ok()
-        .and_then(|containers| docker::container_for(&containers, root).cloned());
-    devcontainer_for_target(cli, root, env, command, target.as_ref())
-}
-
+/// `target` short-circuits the CLI's own container lookup with the container
+/// `workspace_plan` already resolved for this pane — needed for worktrees,
+/// where the workspace folder's own labels name no container, and faster
+/// everywhere else (one `docker ps` instead of three).
 fn devcontainer_for_target(
     cli: &Path,
     root: &Path,
@@ -361,15 +431,18 @@ fn devcontainer_for_target(
 /// the CLI. `run` calls it before each session — `start` is idempotent in there,
 /// so it also recovers a relay that died since the last one.
 pub fn relay_in_container(verb: &str) -> i32 {
-    let Some(root) = workspace_root() else {
-        eprintln!("exec: no devcontainer configuration above the pane's cwd");
-        return 1;
+    let plan = match workspace_plan() {
+        Ok(plan) => plan,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
     };
     let Some(cli) = resolve_cli() else {
         eprintln!("exec: devcontainer CLI not found on PATH.");
         return 127;
     };
-    match container_relay(&cli, &root, verb) {
+    match container_relay(&cli, &plan.cli_root, plan.container.as_ref(), verb) {
         Ok(_) => 0,
         Err(msg) => {
             eprintln!("{msg}");
@@ -390,19 +463,31 @@ enum Probe {
 
 /// Resolve a working container-side relay and run `verb` against it, pushing
 /// a bundled musl binary in via `docker cp` on the first miss and retrying
-/// once. Returns the `HERDR_SOCKET_PATH` the relay ended up bound to.
-fn container_relay(cli: &Path, root: &Path, verb: &str) -> Result<String, String> {
-    let arch = match probe_relay(cli, root, verb)? {
+/// once. Returns the `HERDR_SOCKET_PATH` the relay ended up bound to. `target`
+/// is the container resolved for this pane's cwd — `None` (project's container
+/// not up yet) leaves nothing to push into, so only the in-container build can
+/// answer.
+fn container_relay(
+    cli: &Path,
+    root: &Path,
+    target: Option<&docker::Container>,
+    verb: &str,
+) -> Result<String, String> {
+    let arch = match probe_relay(cli, root, target, verb)? {
         Probe::Ready(socket) => return Ok(socket),
         Probe::NeedsBinary(arch) => arch,
     };
-    if let Err(push_err) = push_relay_binary(root, &arch) {
+    let push = match target {
+        Some(container) => push_relay_binary(&container.name, &arch),
+        None => Err("exec: no container to push a relay binary into".to_string()),
+    };
+    if let Err(push_err) = push {
         // No bundled binary for this arch (or the push itself failed): the
         // only other way to get a relay running is to build it in place, and
         // only when the container is unmistakably our own crate.
-        return probe_source_fallback(cli, root, verb).map_err(|_| push_err);
+        return probe_source_fallback(cli, root, target, verb).map_err(|_| push_err);
     }
-    match probe_relay(cli, root, verb)? {
+    match probe_relay(cli, root, target, verb)? {
         Probe::Ready(socket) => Ok(socket),
         Probe::NeedsBinary(arch) => Err(format!(
             "exec: pushed a relay binary but the container ({arch}) still can't run it"
@@ -411,7 +496,12 @@ fn container_relay(cli: &Path, root: &Path, verb: &str) -> Result<String, String
 }
 
 /// Run `RELAY_BOOTSTRAP` and interpret what it found.
-fn probe_relay(cli: &Path, root: &Path, verb: &str) -> Result<Probe, String> {
+fn probe_relay(
+    cli: &Path,
+    root: &Path,
+    target: Option<&docker::Container>,
+    verb: &str,
+) -> Result<Probe, String> {
     let script = [
         "sh".to_string(),
         "-c".to_string(),
@@ -420,7 +510,7 @@ fn probe_relay(cli: &Path, root: &Path, verb: &str) -> Result<Probe, String> {
         VERSION.to_string(),
         verb.to_string(),
     ];
-    let out = run_bootstrap(cli, root, &script)?;
+    let out = run_bootstrap(cli, root, target, &script)?;
     let (socket, need) = parse_bootstrap_output(&out.stdout);
     if let Some(arch) = need {
         return Ok(Probe::NeedsBinary(arch));
@@ -437,7 +527,12 @@ fn probe_relay(cli: &Path, root: &Path, verb: &str) -> Result<Probe, String> {
 /// Run `SOURCE_FALLBACK` — only reached when no bundled binary could be
 /// pushed in. Guarded by the script itself against building an unrelated
 /// project.
-fn probe_source_fallback(cli: &Path, root: &Path, verb: &str) -> Result<String, String> {
+fn probe_source_fallback(
+    cli: &Path,
+    root: &Path,
+    target: Option<&docker::Container>,
+    verb: &str,
+) -> Result<String, String> {
     let script = [
         "sh".to_string(),
         "-c".to_string(),
@@ -445,7 +540,7 @@ fn probe_source_fallback(cli: &Path, root: &Path, verb: &str) -> Result<String, 
         "relay-source-fallback".to_string(),
         verb.to_string(),
     ];
-    let out = run_bootstrap(cli, root, &script)?;
+    let out = run_bootstrap(cli, root, target, &script)?;
     if !out.success {
         return Err("exec: container relay unavailable — agent state won't reach herdr".into());
     }
@@ -462,12 +557,17 @@ struct BootstrapOutput {
     stdout: String,
 }
 
-fn run_bootstrap(cli: &Path, root: &Path, script: &[String]) -> Result<BootstrapOutput, String> {
+fn run_bootstrap(
+    cli: &Path,
+    root: &Path,
+    target: Option<&docker::Container>,
+    script: &[String],
+) -> Result<BootstrapOutput, String> {
     let env = vec![
         ("HERDR_RELAY_PORT", settings::port().to_string()),
         ("HERDR_RELAY_HOST", settings::relay_host()),
     ];
-    let out = devcontainer(cli, root, &env, script)
+    let out = devcontainer_for_target(cli, root, &env, script, target)
         .output()
         .map_err(|e| format!("exec: cannot run the devcontainer CLI: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -510,25 +610,22 @@ fn parse_bootstrap_output(stdout: &str) -> (Option<String>, Option<String>) {
 /// containers that bind-mount a live Unix socket (e.g. docker-outside-of-docker's
 /// `docker.sock`), since its tar machinery walks the whole changed-file set.
 /// Streaming over `exec -i` stdin avoids that.
-fn push_relay_binary(root: &Path, arch: &str) -> Result<(), String> {
+fn push_relay_binary(container: &str, arch: &str) -> Result<(), String> {
     let triple = musl_triple(arch)
         .ok_or_else(|| format!("exec: no relay binary published for container arch {arch}"))?;
     let local = bundled_relay_binary(triple)?;
-    let container = container_name(root)?;
     let dest = format!("/tmp/herdr-devcontainer-status-{VERSION}");
 
     let file = std::fs::File::open(&local)
         .map_err(|e| format!("exec: cannot open {}: {e}", local.display()))?;
 
     let write = Command::new("docker")
-        .args([
-            "exec",
-            "-i",
-            &container,
-            "sh",
-            "-c",
-            &format!("cat > {dest} && chmod +x {dest}"),
-        ])
+        .arg("exec")
+        .arg("-i")
+        .arg(container)
+        .arg("sh")
+        .arg("-c")
+        .arg(format!("cat > {dest} && chmod +x {dest}"))
         .stdin(Stdio::from(file))
         .status()
         .map_err(|e| format!("exec: docker exec: {e}"))?;
@@ -538,17 +635,6 @@ fn push_relay_binary(root: &Path, arch: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Which container `root`'s devcontainer runs as — `docker::container_for`,
-/// the same match (dogfood fallback included) `main::detect` uses for
-/// status, so `exec` and the status hook can never disagree about which
-/// container a project's pane means.
-fn container_name(root: &Path) -> Result<String, String> {
-    let containers = docker::list()?;
-    docker::container_for(&containers, root)
-        .map(|c| c.name.clone())
-        .ok_or_else(|| format!("exec: no container labelled for {}", root.display()))
 }
 
 /// `build.sh` bundles both linux targets next to the host binary at
@@ -604,14 +690,6 @@ fn wait(mut cmd: Command) -> i32 {
             1
         }
     }
-}
-
-fn workspace_root() -> Option<PathBuf> {
-    let cwd = std::env::var_os("HERDR_PANE_CWD")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())?;
-    let cwd = PathBuf::from(docker::normalize_wsl_path(&cwd.to_string_lossy()));
-    crate::discover::find(&cwd).map(|d| d.project_root)
 }
 
 fn resolve_cli() -> Option<PathBuf> {
@@ -802,11 +880,12 @@ mod tests {
 
     #[test]
     fn builds_a_remote_env_flag_per_variable() {
-        let cmd = devcontainer(
+        let cmd = devcontainer_for_target(
             Path::new("/bin/devcontainer"),
             Path::new("/p/api"),
             &session_env("w9:p3", "/home/vscode/.herdr/herdr.sock"),
             &["claude".to_string(), "--continue".to_string()],
+            None,
         );
         let args: Vec<String> = cmd
             .get_args()
@@ -823,17 +902,53 @@ mod tests {
 
     #[test]
     fn no_remote_env_flags_without_a_pane() {
-        let cmd = devcontainer(
+        let cmd = devcontainer_for_target(
             Path::new("/bin/devcontainer"),
             Path::new("/p/api"),
             &[],
             &["bash".to_string()],
+            None,
         );
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, ["exec", "--workspace-folder", "/p/api", "bash"]);
+    }
+
+    #[test]
+    fn a_worktree_pane_gets_wrapped_to_run_in_its_own_directory() {
+        // The worktree case: the container belongs to the enclosing root, so
+        // the command is wrapped to cd into the mapped subdir first.
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let wrapped = apply_cwd(
+            &args(&["pi"]),
+            &CwdTarget::Absolute(PathBuf::from("/workspaces/repo/worktree")),
+        );
+        assert_eq!(wrapped[0], "sh");
+        assert_eq!(wrapped[1], "-c");
+        assert!(wrapped[2].contains("cd -- \"$0\""));
+        assert!(wrapped[2].contains("exec \"$@\""));
+        assert_eq!(wrapped[3], "/workspaces/repo/worktree");
+        assert_eq!(wrapped[4..], ["pi"]);
+
+        // The wrapper passes argv through untouched — no re-quoting, however
+        // many arguments or how awkward they look.
+        let wrapped = apply_cwd(
+            &args(&["pi", "--flag with spaces", "$(rm -rf /)"]),
+            &CwdTarget::Relative(PathBuf::from("worktree")),
+        );
+        assert_eq!(wrapped[3], "worktree");
+        assert_eq!(wrapped[4..], ["pi", "--flag with spaces", "$(rm -rf /)"]);
+    }
+
+    #[test]
+    fn no_wrapper_at_the_workspace_root() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            apply_cwd(&args(&["claude", "--continue"]), &CwdTarget::Root),
+            args(&["claude", "--continue"])
+        );
     }
 
     #[test]

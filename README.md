@@ -57,6 +57,17 @@ project doesn't need a Rust toolchain or any relation to this crate at all.
 See [`.devcontainer/README.md`](.devcontainer/README.md) if you want the internals of how
 the two ends of the relay fit together.
 
+### Git worktrees
+
+Panes opened inside a git worktree need no extra setup — even if the worktree contains
+its own `.devcontainer/`. That is often not the devcontainer that will run the
+command, so docker decides membership: the container whose `devcontainer.local_folder`
+label is an ancestor of the pane's cwd, deepest match winning (a worktree given a
+container of its own still beats the enclosing root). The command then runs inside that
+container at the worktree's own directory, mapped through the workspace mount, and
+`refresh`/`hook` report the enclosing container for such panes instead of `none`.
+See [USAGE.md](USAGE.md) § "Git worktrees".
+
 ## Requirements
 
 - [Docker](https://docs.docker.com/get-started/get-docker/), running
